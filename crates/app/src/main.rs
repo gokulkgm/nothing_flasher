@@ -999,7 +999,24 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            move |_, cx| cx.new(|cx| FlasherApp::new(bridge.clone(), cx)),
+            move |window, cx| {
+                let view = cx.new(|cx| FlasherApp::new(bridge.clone(), cx));
+                let weak_view = view.downgrade();
+                window.on_window_should_close(cx, move |_, cx| {
+                    weak_view
+                        .update(cx, |app, cx| {
+                            if app.operation == Operation::Flashing {
+                                app.push_log("Close is disabled while flashing; wait for completion or abort");
+                                cx.notify();
+                                false
+                            } else {
+                                true
+                            }
+                        })
+                        .unwrap_or(true)
+                });
+                view
+            },
         )
         .detach_and_log_err(cx);
         cx.activate(true);
