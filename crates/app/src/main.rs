@@ -715,6 +715,27 @@ impl Render for FlasherApp {
                                         }))
                                     })
                                     .child(button("Download, extract & verify", can_download, false)),
+                            )
+                            .child(
+                                div()
+                                    .id("reload-catalog")
+                                    .when(!busy, |this| {
+                                        this.on_click(cx.listener(|this, _, _, cx| {
+                                            this.releases.clear();
+                                            this.selected_release = None;
+                                            this.plan_lines.clear();
+                                            this.plan_acknowledged = false;
+                                            this.firmware = None;
+                                            this.device = None;
+                                            this.flash_complete = false;
+                                            this.send_operation(
+                                                Operation::LoadingCatalog,
+                                                WorkerCommand::LoadCatalog,
+                                            );
+                                            cx.notify();
+                                        }))
+                                    })
+                                    .child(button("Reload catalog", !busy, false)),
                             ),
                     )
                     .child(

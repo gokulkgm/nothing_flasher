@@ -74,9 +74,16 @@ impl CatalogClient {
             if let Some(cached) = cached {
                 return Ok(cached.releases);
             }
+            let status = response.status();
+            let hint = if status == reqwest::StatusCode::FORBIDDEN
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            {
+                " (GitHub API rate limit may be exhausted; set GITHUB_TOKEN or retry later)"
+            } else {
+                ""
+            };
             return Err(CoreError::Catalog(format!(
-                "GitHub releases request failed with HTTP {}",
-                response.status()
+                "GitHub releases request failed with HTTP {status}{hint}"
             )));
         }
 
