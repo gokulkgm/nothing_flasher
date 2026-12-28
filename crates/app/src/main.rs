@@ -485,8 +485,10 @@ fn toggle_row(
         .cursor_pointer()
         .hover(|style| style.bg(rgb(PANEL_ALT)))
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.set_toggle(kind);
-            cx.notify();
+            if !this.operation.busy() {
+                this.set_toggle(kind);
+                cx.notify();
+            }
         }))
         .child(
             div()
@@ -558,9 +560,15 @@ impl Render for FlasherApp {
                     .cursor_pointer()
                     .when(!complete, |this| this.opacity(0.45))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if complete {
+                        if complete && !busy {
+                            if this.selected_release != Some(index) {
+                                this.firmware = None;
+                                this.device = None;
+                                this.flash_complete = false;
+                            }
                             this.selected_release = Some(index);
                             this.plan_lines.clear();
+                            this.plan_acknowledged = false;
                             cx.notify();
                         }
                     }))
