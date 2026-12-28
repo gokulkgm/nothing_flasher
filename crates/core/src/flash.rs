@@ -34,7 +34,30 @@ impl FlashPlan {
         self.steps
             .iter()
             .enumerate()
-            .map(|(index, step)| format!("{}. {}", index + 1, step.description))
+            .map(|(index, step)| {
+                let base = format!("{}. {}", index + 1, step.description);
+                match &step.kind {
+                    PlannedStepKind::FastbootCommand { args, .. } => {
+                        let rendered = args
+                            .iter()
+                            .map(|arg| {
+                                let text = arg.to_string_lossy();
+                                if text.ends_with(".img") {
+                                    std::path::Path::new(text.as_ref())
+                                        .file_name()
+                                        .map(|name| name.to_string_lossy().to_string())
+                                        .unwrap_or_else(|| text.to_string())
+                                } else {
+                                    text.to_string()
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        format!("{base} — fastboot -s <connected-serial> {rendered}")
+                    }
+                    PlannedStepKind::WaitForMode { .. } => base,
+                }
+            })
             .collect()
     }
 }
