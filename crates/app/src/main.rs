@@ -401,7 +401,7 @@ fn card() -> Div {
 
 fn button(label: &'static str, enabled: bool, destructive: bool) -> Div {
     let color = if !enabled {
-        rgb(0x38404d)
+        rgb(0x202632)
     } else if destructive {
         rgb(DANGER)
     } else {
@@ -412,7 +412,7 @@ fn button(label: &'static str, enabled: bool, destructive: bool) -> Div {
         .py_2()
         .rounded_md()
         .bg(color)
-        .text_color(rgb(0xffffff))
+        .text_color(rgb(if enabled { 0xffffff } else { MUTED }))
         .text_sm()
         .when(enabled, |this| {
             this.cursor_pointer().hover(|style| style.opacity(0.86))
