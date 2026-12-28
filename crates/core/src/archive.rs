@@ -1,0 +1,334 @@
+use crate::error::{CoreError, Result};
+use crate::models::{AssetKind, FirmwareRelease};
+use crate::progress::{CoreEvent, EventSink, LogLevel, emit, log};
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+pub struct ExtractedFirmware {
+    pub directory: PathBuf,
+    pub images: Vec<String>,
+}
+
+pub async fn extract_release_archives(
+    release: &FirmwareRelease,
+    download_dir: impl AsRef<Path>,
+    extract_dir: impl AsRef<Path>,
+    sink: EventSink,
+) -> Result<ExtractedFirmware> {
+    let download_dir = download_dir.as_ref();
+    let extract_dir = extract_dir.as_ref();
+    prepare_extract_dir(extract_dir)?;
+    emit(
+        &sink,
+        CoreEvent::Stage(crate::models::PipelineStage::Extracting),
+    );
+    let archive_bytes = release
+        .downloadable_assets()
+        .into_iter()
+        .filter(|asset| asset.kind() != AssetKind::HashManifest)
+        .map(|asset| {
+            std::fs::metadata(download_dir.join(&asset.name))
+                .map(|metadata| metadata.len())
+                .unwrap_or(0)
+        })
+        .sum();
+    emit(
+        &sink,
+        CoreEvent::ExtractionBatchStarted {
+            total_bytes: archive_bytes,
+        },
+    );
+
+    let boot = release
+        .asset(AssetKind::BootArchive)
+        .ok_or_else(|| CoreError::Archive("missing boot archive metadata".into()))?;
+    let firmware = release
+        .asset(AssetKind::FirmwareArchive)
+        .ok_or_else(|| CoreError::Archive("missing firmware archive metadata".into()))?;
+
+    let mut images = Vec::new();
+    extract_named_archive(
+        &boot.name,
+        &[download_dir.join(&boot.name)],
+        extract_dir,
+        sink.clone(),
+    )
+    .await?
+    .into_iter()
+    .for_each(|name| images.push(name));
+
+    extract_named_archive(
+        &firmware.name,
+        &[download_dir.join(&firmware.name)],
+        extract_dir,
+        sink.clone(),
+    )
+    .await?
+    .into_iter()
+    .for_each(|name| images.push(name));
+
+    if let Some(logical_single) = release.asset(AssetKind::LogicalArchiveSingle) {
+        extract_named_archive(
+            &logical_single.name,
+            &[download_dir.join(&logical_single.name)],
+            extract_dir,
+            sink.clone(),
+        )
+        .await?
+        .into_iter()
+        .for_each(|name| images.push(name));
+    } else {
+        let parts = release.logical_parts();
+        if parts.is_empty() {
+            return Err(CoreError::Archive(
+                "release has no logical archive assets".into(),
+            ));
+        }
+        let paths = parts
+            .iter()
+            .map(|asset| download_dir.join(&asset.name))
+            .collect::<Vec<_>>();
+        for path in &paths {
+            if !path.exists() {
+                return Err(CoreError::Archive(format!(
+                    "missing logical archive part {}",
+                    path.display()
+                )));
+            }
+        }
+        let display_name = parts
+            .first()
+            .map(|asset| asset.name.trim_end_matches(".001").to_string())
+            .unwrap_or_else(|| "logical archive".to_string());
+        extract_named_archive(&display_name, &paths, extract_dir, sink.clone())
+            .await?
+            .into_iter()
+            .for_each(|name| images.push(name));
+    }
+
+    images.sort();
+    images.dedup();
+    log(
+        &sink,
+        LogLevel::Info,
+        format!("Extraction complete: {} partition images", images.len()),
+    );
+    Ok(ExtractedFirmware {
+        directory: extract_dir.to_path_buf(),
+        images,
+    })
+}
+
+fn prepare_extract_dir(path: &Path) -> Result<()> {
+    std::fs::create_dir_all(path)?;
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        if entry.file_type()?.is_file() && name.ends_with(".img") {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+async fn extract_named_archive(
+    display_name: &str,
+    paths: &[PathBuf],
+    extract_dir: &Path,
+    sink: EventSink,
+) -> Result<Vec<String>> {
+    let total_bytes = paths
+        .iter()
+        .map(|path| std::fs::metadata(path).map(|metadata| metadata.len()))
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
+        .sum();
+    emit(
+        &sink,
+        CoreEvent::ExtractionStarted {
+            archive: display_name.to_string(),
+            total_bytes,
+        },
+    );
+    log(&sink, LogLevel::Info, format!("Extracting {display_name}"));
+
+    let progress = Arc::new(AtomicU64::new(0));
+    let blocking_progress = Arc::clone(&progress);
+    let blocking_paths = paths.to_vec();
+    let blocking_dir = extract_dir.to_path_buf();
+    let task = tokio::task::spawn_blocking(move || {
+        extract_tar_zst(&blocking_paths, &blocking_dir, blocking_progress)
+    });
+
+    let monitor_sink = sink.clone();
+    let monitor_archive = display_name.to_string();
+    let monitor_progress = Arc::clone(&progress);
+    let monitor = tokio::spawn(async move {
+        loop {
+            emit(
+                &monitor_sink,
+                CoreEvent::ExtractionProgress {
+                    archive: monitor_archive.clone(),
+                    processed_bytes: monitor_progress.load(Ordering::Relaxed),
+                    total_bytes,
+                },
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+
+    let result = task.await?;
+    monitor.abort();
+    let images = result?;
+    emit(
+        &sink,
+        CoreEvent::ExtractionFinished {
+            archive: display_name.to_string(),
+        },
+    );
+    Ok(images)
+}
+
+fn extract_tar_zst(
+    paths: &[PathBuf],
+    extract_dir: &Path,
+    progress: Arc<AtomicU64>,
+) -> Result<Vec<String>> {
+    let multi = MultiFileReader::open(paths)?;
+    let counting = CountingReader::new(multi, progress);
+    let decoder = zstd::Decoder::new(counting)?;
+    let mut archive = tar::Archive::new(decoder);
+    let mut images = Vec::new();
+
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let entry_path = entry.path()?.into_owned();
+        let Some(file_name) = validate_archive_entry(&entry_path)? else {
+            continue;
+        };
+        if entry.header().entry_type() != tar::EntryType::Regular {
+            continue;
+        }
+        let available = fs2::available_space(extract_dir)?;
+        let required = entry.size().saturating_add(64 * 1024 * 1024);
+        if available < required {
+            return Err(CoreError::Archive(format!(
+                "insufficient disk space while extracting {file_name}: need {:.1} GiB including safety margin, have {:.1} GiB",
+                required as f64 / 1024.0 / 1024.0 / 1024.0,
+                available as f64 / 1024.0 / 1024.0 / 1024.0
+            )));
+        }
+        let output = extract_dir.join(&file_name);
+        let mut output_file = File::create(&output)?;
+        io::copy(&mut entry, &mut output_file)?;
+        images.push(file_name);
+    }
+    Ok(images)
+}
+
+fn validate_archive_entry(path: &Path) -> Result<Option<String>> {
+    let raw = path.as_os_str().to_string_lossy();
+    let name = raw.strip_prefix("./").unwrap_or(&raw);
+    let safe_root_file =
+        !name.is_empty() && !name.contains('/') && !name.contains('\\') && !name.starts_with('.');
+    if !safe_root_file {
+        return Err(CoreError::UnsafeArchiveEntry(path.display().to_string()));
+    }
+    if !name.ends_with(".img") {
+        return Ok(None);
+    }
+    let valid_image_name = name[..name.len() - 4]
+        .bytes()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
+    if !valid_image_name {
+        return Err(CoreError::UnsafeArchiveEntry(path.display().to_string()));
+    }
+    Ok(Some(name.to_string()))
+}
+
+struct MultiFileReader {
+    paths: Vec<PathBuf>,
+    current: Option<File>,
+    index: usize,
+}
+
+impl MultiFileReader {
+    fn open(paths: &[PathBuf]) -> Result<Self> {
+        if paths.is_empty() {
+            return Err(CoreError::Archive("no archive paths supplied".into()));
+        }
+        Ok(Self {
+            paths: paths.to_vec(),
+            current: None,
+            index: 0,
+        })
+    }
+}
+
+impl Read for MultiFileReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.current.is_none() {
+                if self.index >= self.paths.len() {
+                    return Ok(0);
+                }
+                self.current = Some(File::open(&self.paths[self.index])?);
+                self.index += 1;
+            }
+            let file = self.current.as_mut().expect("current file just opened");
+            let read = file.read(buffer)?;
+            if read > 0 {
+                return Ok(read);
+            }
+            self.current = None;
+        }
+    }
+}
+
+struct CountingReader<R> {
+    inner: R,
+    progress: Arc<AtomicU64>,
+}
+
+impl<R> CountingReader<R> {
+    fn new(inner: R, progress: Arc<AtomicU64>) -> Self {
+        Self { inner, progress }
+    }
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buffer)?;
+        self.progress.fetch_add(read as u64, Ordering::Relaxed);
+        Ok(read)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_archive_entry;
+    use std::path::Path;
+
+    #[test]
+    fn archive_entry_validation() {
+        assert_eq!(
+            validate_archive_entry(Path::new("boot.img")).unwrap(),
+            Some("boot.img".to_string())
+        );
+        assert_eq!(
+            validate_archive_entry(Path::new("./vendor_boot.img")).unwrap(),
+            Some("vendor_boot.img".to_string())
+        );
+        assert_eq!(
+            validate_archive_entry(Path::new("spike0en_nothing_archive.txt")).unwrap(),
+            None
+        );
+        assert!(validate_archive_entry(Path::new("../boot.img")).is_err());
+        assert!(validate_archive_entry(Path::new("x/boot.img")).is_err());
+    }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "nothing-flasher"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native macOS Nothing OS fastboot flashing utility"
+
+[[bin]]
+name = "nothing-flasher"
+path = "src/main.rs"
+
+[dependencies]
+gpui = "0.3"
+gpui_platform = { version = "0.3", features = ["font-kit", "wayland", "x11"] }
+dirs = "6"
+nothing-flasher-core = { path = "../core" }
+serde_json = "1"
+tokio = { version = "1", features = ["sync", "rt-multi-thread"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[lints]
+workspace = true
