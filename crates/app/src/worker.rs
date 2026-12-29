@@ -310,6 +310,7 @@ impl WorkerState {
         .await?;
         run_isolated_flash(
             prepared.fastboot.path().to_path_buf(),
+            prepared.profile.clone(),
             report,
             serial,
             options,
