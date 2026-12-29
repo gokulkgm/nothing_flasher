@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
 
 const PARALLEL_DOWNLOADS: usize = 2;
+const EXTRACT_SPACE_MARGIN: u64 = 64 * 1024 * 1024;
 
 pub struct DownloadManager {
     http: reqwest::Client,
@@ -252,7 +253,9 @@ fn conservative_space_requirement(
     let download_increment = compressed_total.saturating_sub(already_cached);
     let extraction_increment =
         compressed_total.saturating_sub(reclaimable_extraction_bytes.min(compressed_total));
-    download_increment.saturating_add(extraction_increment)
+    download_increment
+        .saturating_add(extraction_increment)
+        .saturating_add(EXTRACT_SPACE_MARGIN)
 }
 
 fn validate_file_name(name: &str) -> Result<()> {
@@ -266,7 +269,7 @@ fn validate_file_name(name: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{conservative_space_requirement, validate_file_name};
+    use super::{EXTRACT_SPACE_MARGIN, conservative_space_requirement, validate_file_name};
     use crate::models::ReleaseAsset;
 
     #[test]
@@ -286,10 +289,19 @@ mod tests {
             download_url: "https://example.invalid/firmware.tar.zst".into(),
         };
         let assets = vec![&asset];
-        assert_eq!(conservative_space_requirement(&assets, temp.path(), 0), 200);
+        assert_eq!(
+            conservative_space_requirement(&assets, temp.path(), 0),
+            200 + EXTRACT_SPACE_MARGIN
+        );
 
         std::fs::write(temp.path().join(&asset.name), vec![0_u8; 100]).unwrap();
-        assert_eq!(conservative_space_requirement(&assets, temp.path(), 0), 100);
-        assert_eq!(conservative_space_requirement(&assets, temp.path(), 100), 0);
+        assert_eq!(
+            conservative_space_requirement(&assets, temp.path(), 0),
+            100 + EXTRACT_SPACE_MARGIN
+        );
+        assert_eq!(
+            conservative_space_requirement(&assets, temp.path(), 100),
+            EXTRACT_SPACE_MARGIN
+        );
     }
 }
