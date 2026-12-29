@@ -1,6 +1,6 @@
 use crate::error::{CoreError, Result};
 use crate::models::{AssetKind, FirmwareRelease, ReleaseAsset};
-use reqwest::header::{AUTHORIZATION, ETAG, IF_NONE_MATCH, USER_AGENT};
+use reqwest::header::{AUTHORIZATION, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -23,7 +23,6 @@ struct GitHubRelease {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct CachedCatalog {
-    etag: Option<String>,
     releases: Vec<FirmwareRelease>,
 }
 
@@ -57,18 +56,8 @@ impl CatalogClient {
         {
             request = request.header(AUTHORIZATION, format!("Bearer {token}"));
         }
-        if let Some(cached) = &cached
-            && let Some(etag) = &cached.etag
-        {
-            request = request.header(IF_NONE_MATCH, etag);
-        }
 
         let response = request.send().await.map_err(CoreError::Http)?;
-        if response.status() == reqwest::StatusCode::NOT_MODIFIED
-            && let Some(cached) = cached
-        {
-            return Ok(cached.releases);
-        }
 
         if !response.status().is_success() {
             if let Some(cached) = cached {
@@ -87,11 +76,6 @@ impl CatalogClient {
             )));
         }
 
-        let etag = response
-            .headers()
-            .get(ETAG)
-            .and_then(|value| value.to_str().ok())
-            .map(ToOwned::to_owned);
         let first_page: Vec<GitHubRelease> = response.json().await.map_err(CoreError::Http)?;
         let mut all_releases = first_page;
 
@@ -130,7 +114,6 @@ impl CatalogClient {
             .collect::<Vec<_>>();
 
         let cache = CachedCatalog {
-            etag,
             releases: releases.clone(),
         };
         if let Ok(serialized) = serde_json::to_string_pretty(&cache) {
