@@ -133,16 +133,15 @@ pub async fn flash_worker_main(job_path: PathBuf) -> Result<()> {
     drop(event_tx);
     let _ = writer.await;
 
-    match result {
-        Ok(()) => {
-            let checkpoint = work_dir.join("flash-checkpoint.json");
-            if std::fs::copy(checkpoint, original_directory.join("flash-checkpoint.json")).is_ok() {
-                let _ = std::fs::remove_dir_all(work_dir);
-            }
-        }
-        Err(error) => {
-            write_message(&FlashWorkerMessage::Error(error.to_string()));
-        }
+    let checkpoint = work_dir.join("flash-checkpoint.json");
+    let checkpoint_exists = checkpoint.exists();
+    let checkpoint_copied =
+        std::fs::copy(checkpoint, original_directory.join("flash-checkpoint.json")).is_ok();
+    if checkpoint_copied || !checkpoint_exists {
+        let _ = std::fs::remove_dir_all(work_dir);
+    }
+    if let Err(error) = result {
+        write_message(&FlashWorkerMessage::Error(error.to_string()));
     }
     Ok(())
 }
