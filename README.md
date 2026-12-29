@@ -10,8 +10,10 @@ The app uses Rust and GPUI. Firmware catalog, download, extraction, verification
 - Verifies every extracted `.img` against the upstream SHA-256 manifest before enabling Flash.
 - Requires exactly one connected fastboot device.
 - Validates the connected device product against the selected device profile.
+- Binds the confirmed flash operation to the validated device serial and refuses a replacement device before any write.
 - Revalidates the device after rebooting from bootloader fastboot into userspace fastbootd.
 - Uses strict mode only: any checksum mismatch, missing image, product mismatch, unexpected device state, timeout, or failed fastboot command aborts immediately.
+- Runs partition writes in an isolated helper process so quitting the UI does not terminate an active flash midway.
 - Disables cancellation once writing starts because stopping midway can leave the phone partially written.
 - Writes a persistent `flash-checkpoint.json` beside the extracted firmware for recovery diagnostics.
 - Rehashes all images immediately before writing, so the Flash action is tied to the bytes present on disk.

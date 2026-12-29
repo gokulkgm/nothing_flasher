@@ -1,9 +1,10 @@
+use crate::flash_worker::run_isolated_flash;
 use nothing_flasher_core::Result;
-use nothing_flasher_core::archive::extract_release_archives;
+use nothing_flasher_core::archive::{extract_release_archives, reclaimable_image_bytes};
 use nothing_flasher_core::catalog::CatalogClient;
 use nothing_flasher_core::device::Fastboot;
 use nothing_flasher_core::download::DownloadManager;
-use nothing_flasher_core::flash::{build_pong_plan, execute_flash_plan, reboot_system};
+use nothing_flasher_core::flash::{build_pong_plan, reboot_system};
 use nothing_flasher_core::models::{
     AssetKind, DeviceProfile, FirmwareRelease, FlashOptions, PipelineStage, VerificationReport,
     pong_profile,
@@ -18,10 +19,17 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 #[derive(Clone, Debug)]
 pub enum WorkerCommand {
     LoadCatalog,
-    PrepareFirmware { release: FirmwareRelease },
+    PrepareFirmware {
+        release: FirmwareRelease,
+    },
     CheckDevice,
-    BuildPlan { options: FlashOptions },
-    Flash { options: FlashOptions },
+    BuildPlan {
+        options: FlashOptions,
+    },
+    Flash {
+        options: FlashOptions,
+        serial: String,
+    },
     RebootSystem,
 }
 
@@ -94,7 +102,7 @@ impl WorkerState {
             WorkerCommand::PrepareFirmware { release } => self.prepare_firmware(release).await,
             WorkerCommand::CheckDevice => self.check_device().await,
             WorkerCommand::BuildPlan { options } => self.build_plan(options),
-            WorkerCommand::Flash { options } => self.flash(options).await,
+            WorkerCommand::Flash { options, serial } => self.flash(options, serial).await,
             WorkerCommand::RebootSystem => self.reboot().await,
         };
         if let Err(error) = result {
@@ -150,8 +158,14 @@ impl WorkerState {
         let extract_dir = data_root.join("extracted");
         let downloader = DownloadManager::new();
 
+        let reclaimable_extraction_bytes = reclaimable_image_bytes(&extract_dir)?;
         downloader
-            .download_release_assets(&release, &download_dir, self.sink.clone())
+            .download_release_assets(
+                &release,
+                &download_dir,
+                reclaimable_extraction_bytes,
+                self.sink.clone(),
+            )
             .await?;
         let extracted =
             extract_release_archives(&release, &download_dir, &extract_dir, self.sink.clone())
@@ -268,7 +282,7 @@ impl WorkerState {
         Ok(())
     }
 
-    async fn flash(&mut self, options: FlashOptions) -> Result<()> {
+    async fn flash(&mut self, options: FlashOptions, serial: String) -> Result<()> {
         let prepared = self.prepared.as_ref().ok_or_else(|| {
             nothing_flasher_core::CoreError::InvalidState(
                 "firmware must be downloaded and verified first".into(),
@@ -294,10 +308,10 @@ impl WorkerState {
             self.sink.clone(),
         )
         .await?;
-        execute_flash_plan(
-            prepared.fastboot.clone(),
-            prepared.profile.clone(),
+        run_isolated_flash(
+            prepared.fastboot.path().to_path_buf(),
             report,
+            serial,
             options,
             self.sink.clone(),
         )

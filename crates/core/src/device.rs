@@ -2,7 +2,7 @@ use crate::error::{CoreError, Result};
 use crate::models::DeviceProfile;
 use crate::progress::{CoreEvent, EventSink, emit};
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
@@ -23,6 +23,10 @@ pub struct FastbootOutput {
 impl Fastboot {
     pub fn new(path: PathBuf) -> Self {
         Self { path }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     pub async fn run<I, S>(

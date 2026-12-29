@@ -3253,6 +3253,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "nothing-flasher-core",
+ "serde",
  "serde_json",
  "tokio",
  "tracing-subscriber",

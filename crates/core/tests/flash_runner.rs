@@ -106,6 +106,7 @@ async fn strict_plan_executes_in_order_against_fake_fastboot() {
         Fastboot::new(fake_path),
         profile.clone(),
         report,
+        "FAKE_SERIAL",
         FlashOptions::default(),
         tx,
     )
@@ -146,6 +147,30 @@ async fn strict_plan_executes_in_order_against_fake_fastboot() {
 }
 
 #[tokio::test]
+async fn replacement_serial_is_refused_before_any_write() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let profile = pong_profile();
+    let (fake_path, _state_path, log_path) = write_fake_fastboot(root, None);
+    let report = prepare_report(root, &profile);
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let result = execute_flash_plan(
+        Fastboot::new(fake_path),
+        profile,
+        report,
+        "CONFIRMED_SERIAL",
+        FlashOptions::default(),
+        tx,
+    )
+    .await;
+
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("refusing to flash a replacement device"));
+    assert!(!log_path.exists());
+}
+
+#[tokio::test]
 async fn fastboot_failure_aborts_without_continuing() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -158,6 +183,7 @@ async fn fastboot_failure_aborts_without_continuing() {
         Fastboot::new(fake_path),
         profile,
         report,
+        "FAKE_SERIAL",
         FlashOptions::default(),
         tx,
     )

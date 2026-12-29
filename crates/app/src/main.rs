@@ -1,3 +1,4 @@
+mod flash_worker;
 mod worker;
 
 use gpui::{
@@ -886,11 +887,20 @@ impl Render for FlasherApp {
                                                     .when(can_flash, |this| {
                                                         this.on_click(cx.listener(|this, _, _, cx| {
                                                             let options = this.options;
+                                                            let Some(serial) = this
+                                                                .device
+                                                                .as_ref()
+                                                                .map(|device| device.serial.clone())
+                                                            else {
+                                                                this.push_log("Cannot flash without a validated connected device");
+                                                                cx.notify();
+                                                                return;
+                                                            };
                                                             this.flash_complete = false;
                                                             this.verification_progress.clear();
                                                             this.send_operation(
                                                                 Operation::Flashing,
-                                                                WorkerCommand::Flash { options },
+                                                                WorkerCommand::Flash { options, serial },
                                                             );
                                                             cx.notify();
                                                         }))
@@ -989,7 +999,27 @@ fn main() {
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
+        .with_writer(std::io::stderr)
         .init();
+
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("--flash-worker") {
+        let Some(job_path) = args.next() else {
+            eprintln!("usage: nothing-flasher --flash-worker <flash-job.json>");
+            std::process::exit(2);
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("flash worker runtime must start");
+        if let Err(error) =
+            runtime.block_on(flash_worker::flash_worker_main(PathBuf::from(job_path)))
+        {
+            eprintln!("flash worker failed to start: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     application().run(|cx: &mut App| {
         let bridge = CoreBridge::start();

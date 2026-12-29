@@ -123,6 +123,22 @@ pub async fn extract_release_archives(
     })
 }
 
+pub fn reclaimable_image_bytes(path: &Path) -> Result<u64> {
+    if !path.exists() {
+        return Ok(0);
+    }
+    let mut bytes = 0_u64;
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        if entry.file_type()?.is_file() && name.ends_with(".img") {
+            bytes = bytes.saturating_add(entry.metadata()?.len());
+        }
+    }
+    Ok(bytes)
+}
+
 fn prepare_extract_dir(path: &Path) -> Result<()> {
     std::fs::create_dir_all(path)?;
     for entry in std::fs::read_dir(path)? {

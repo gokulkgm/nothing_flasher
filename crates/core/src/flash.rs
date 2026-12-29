@@ -213,20 +213,38 @@ pub async fn execute_flash_plan(
     fastboot: Fastboot,
     profile: DeviceProfile,
     report: VerificationReport,
+    expected_serial: &str,
     options: FlashOptions,
     sink: EventSink,
 ) -> Result<()> {
     emit(&sink, CoreEvent::Stage(PipelineStage::DevicePreflight));
     let initial = match fastboot
-        .wait_for_device(false, None, Duration::from_secs(2), sink.clone())
+        .wait_for_device(
+            false,
+            Some(expected_serial),
+            Duration::from_secs(2),
+            sink.clone(),
+        )
         .await
     {
         Ok(snapshot) => snapshot,
         Err(_) => {
-            // The device may already be in fastbootd. Normalize it back to bootloader mode.
-            fastboot_wait_in_either_mode(&fastboot, &sink).await?
+            // The confirmed device may already be in fastbootd. Normalize it back to bootloader mode.
+            fastboot_wait_in_either_mode(&fastboot, expected_serial, &sink)
+                .await
+                .map_err(|error| {
+                    CoreError::Device(format!(
+                        "confirmed device {expected_serial} is unavailable; refusing to flash a replacement device: {error}"
+                    ))
+                })?
         }
     };
+    if initial.serial != expected_serial {
+        return Err(CoreError::Device(format!(
+            "confirmed device {expected_serial} was replaced by {}; refusing to flash",
+            initial.serial
+        )));
+    }
     initial.validate_for_profile(&profile)?;
     log(
         &sink,
@@ -369,10 +387,16 @@ pub async fn reboot_system(fastboot: &Fastboot, sink: EventSink) -> Result<()> {
 
 async fn fastboot_wait_in_either_mode(
     fastboot: &Fastboot,
+    expected_serial: &str,
     sink: &EventSink,
 ) -> Result<DeviceSnapshot> {
     fastboot
-        .wait_for_device(true, None, Duration::from_secs(2), sink.clone())
+        .wait_for_device(
+            true,
+            Some(expected_serial),
+            Duration::from_secs(2),
+            sink.clone(),
+        )
         .await
 }
 

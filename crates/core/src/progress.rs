@@ -1,10 +1,11 @@
 use crate::models::{FirmwareRelease, PipelineStage};
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tokio::sync::mpsc::UnboundedSender;
 
 pub type EventSink = UnboundedSender<CoreEvent>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum CoreEvent {
     Log {
         level: LogLevel,
@@ -105,7 +106,7 @@ pub enum CoreEvent {
     Rebooted,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LogLevel {
     Info,
     Warning,

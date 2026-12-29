@@ -31,6 +31,8 @@ pub enum CoreError {
     Fastboot { command: String, output: String },
     #[error("invalid flashing state: {0}")]
     InvalidState(String),
+    #[error("flash error: {0}")]
+    Flash(String),
     #[error("unsafe archive entry: {0}")]
     UnsafeArchiveEntry(String),
     #[error("path is not a file: {0}")]

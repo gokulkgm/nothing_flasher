@@ -32,6 +32,7 @@ impl DownloadManager {
         &self,
         release: &FirmwareRelease,
         destination: impl AsRef<Path>,
+        reclaimable_extraction_bytes: u64,
         sink: EventSink,
     ) -> Result<Vec<PathBuf>> {
         let destination = destination.as_ref();
@@ -47,7 +48,8 @@ impl DownloadManager {
         });
 
         let compressed_total: u64 = assets.iter().map(|asset| asset.size).sum();
-        let conservative_required = compressed_total.saturating_mul(2);
+        let conservative_required =
+            conservative_space_requirement(&assets, destination, reclaimable_extraction_bytes);
         let available = fs2::available_space(destination)?;
         if available < conservative_required {
             return Err(CoreError::Download(format!(
@@ -232,6 +234,27 @@ impl DownloadManager {
     }
 }
 
+fn conservative_space_requirement(
+    assets: &[&ReleaseAsset],
+    destination: &Path,
+    reclaimable_extraction_bytes: u64,
+) -> u64 {
+    let compressed_total: u64 = assets.iter().map(|asset| asset.size).sum();
+    let already_cached = assets.iter().fold(0_u64, |total, asset| {
+        let path = destination.join(&asset.name);
+        match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() && metadata.len() == asset.size => {
+                total.saturating_add(asset.size)
+            }
+            _ => total,
+        }
+    });
+    let download_increment = compressed_total.saturating_sub(already_cached);
+    let extraction_increment =
+        compressed_total.saturating_sub(reclaimable_extraction_bytes.min(compressed_total));
+    download_increment.saturating_add(extraction_increment)
+}
+
 fn validate_file_name(name: &str) -> Result<()> {
     if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
         return Err(CoreError::Download(format!(
@@ -243,7 +266,8 @@ fn validate_file_name(name: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_file_name;
+    use super::{conservative_space_requirement, validate_file_name};
+    use crate::models::ReleaseAsset;
 
     #[test]
     fn rejects_unsafe_names() {
@@ -251,5 +275,21 @@ mod tests {
         assert!(validate_file_name("a/b").is_err());
         assert!(validate_file_name("a\\b").is_err());
         assert!(validate_file_name("ok.tar.zst.001").is_ok());
+    }
+
+    #[test]
+    fn cached_archives_and_reclaimable_images_reduce_space_requirement() {
+        let temp = tempfile::tempdir().unwrap();
+        let asset = ReleaseAsset {
+            name: "firmware.tar.zst".into(),
+            size: 100,
+            download_url: "https://example.invalid/firmware.tar.zst".into(),
+        };
+        let assets = vec![&asset];
+        assert_eq!(conservative_space_requirement(&assets, temp.path(), 0), 200);
+
+        std::fs::write(temp.path().join(&asset.name), vec![0_u8; 100]).unwrap();
+        assert_eq!(conservative_space_requirement(&assets, temp.path(), 0), 100);
+        assert_eq!(conservative_space_requirement(&assets, temp.path(), 100), 0);
     }
 }
