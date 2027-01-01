@@ -51,20 +51,24 @@ fn info_path_for(lock_path: &Path) -> PathBuf {
 }
 
 pub fn acquire_flash_lock(root: &Path, mode: LockMode) -> Result<FlashLock> {
-    acquire_lock(&flash_lock_path(root), mode)
+    acquire_lock(&flash_lock_path(root), mode, "flash")
+}
+
+pub fn acquire_staging_lock(root: &Path) -> Result<FlashLock> {
+    acquire_lock(&prepare_lock_path(root), LockMode::Exclusive, "staging")
 }
 
 pub fn acquire_prepare_locks(root: &Path) -> Result<PrepareLocks> {
     fs::create_dir_all(root)?;
     let flash_shared = acquire_flash_lock(root, LockMode::Shared)?;
-    let prepare_exclusive = acquire_lock(&prepare_lock_path(root), LockMode::Exclusive)?;
+    let prepare_exclusive = acquire_lock(&prepare_lock_path(root), LockMode::Exclusive, "prepare")?;
     Ok(PrepareLocks {
         _flash_shared: flash_shared,
         _prepare_exclusive: prepare_exclusive,
     })
 }
 
-fn acquire_lock(lock_path: &Path, mode: LockMode) -> Result<FlashLock> {
+fn acquire_lock(lock_path: &Path, mode: LockMode, label: &str) -> Result<FlashLock> {
     if let Some(parent) = lock_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -90,7 +94,7 @@ fn acquire_lock(lock_path: &Path, mode: LockMode) -> Result<FlashLock> {
                 })
                 .unwrap_or_default();
             return Err(CoreError::Busy(format!(
-                "lock {} is already held{owner}; refusing concurrent flash or preparation",
+                "lock {} ({label}) is already held{owner}; refusing concurrent flash or preparation",
                 lock_path.display()
             )));
         }
@@ -101,7 +105,7 @@ fn acquire_lock(lock_path: &Path, mode: LockMode) -> Result<FlashLock> {
     if mode == LockMode::Exclusive {
         let owner = LockOwner {
             pid: std::process::id(),
-            mode: "flash".into(),
+            mode: label.to_string(),
             started_unix_secs: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -171,5 +175,24 @@ mod tests {
         assert!(acquire_flash_lock(root, LockMode::Exclusive).is_err());
         drop(locks);
         assert!(acquire_flash_lock(root, LockMode::Exclusive).is_ok());
+    }
+
+    #[test]
+    fn staging_lock_blocks_prepare_cleanup_and_other_staging() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+
+        let staging = acquire_staging_lock(root).unwrap();
+        assert!(acquire_staging_lock(root).is_err());
+        assert!(matches!(
+            acquire_prepare_locks(root),
+            Err(CoreError::Busy(_))
+        ));
+        drop(staging);
+
+        let locks = acquire_prepare_locks(root).unwrap();
+        assert!(acquire_staging_lock(root).is_err());
+        drop(locks);
+        assert!(acquire_staging_lock(root).is_ok());
     }
 }

@@ -6,7 +6,9 @@ use nothing_flasher_core::catalog::CatalogClient;
 use nothing_flasher_core::device::Fastboot;
 use nothing_flasher_core::download::{DownloadManager, FileDownloadOptions};
 use nothing_flasher_core::flash::{build_pong_plan, plan_fingerprint, reboot_system};
-use nothing_flasher_core::lock::{LockMode, acquire_flash_lock, acquire_prepare_locks};
+use nothing_flasher_core::lock::{
+    LockMode, acquire_flash_lock, acquire_prepare_locks, acquire_staging_lock,
+};
 use nothing_flasher_core::models::{
     AssetKind, DeviceProfile, FirmwareRelease, FlashOptions, PipelineStage, VerificationReport,
     pong_profile,
@@ -193,18 +195,87 @@ impl WorkerState {
             )
             .await?;
 
-        let post_download = self
-            .extract_and_verify(&release, &profile, &download_dir, &extract_dir, &downloader)
-            .await;
+        let extracted = match extract_release_archives(
+            &release,
+            &download_dir,
+            &extract_dir,
+            self.sink.clone(),
+        )
+        .await
+        {
+            Ok(extracted) => extracted,
+            Err(error) => {
+                if should_invalidate_archives_on_extract_error(&error) {
+                    invalidate_cached_archives(&release, &download_dir);
+                    log(
+                        &self.sink,
+                        LogLevel::Warning,
+                        "Removed cached firmware archives after archive corruption failure so the next attempt re-downloads them cleanly",
+                    );
+                }
+                return Err(error);
+            }
+        };
 
-        let report = match post_download {
+        // Auxiliary super_empty and manifest downloads never invalidate verified archives.
+        downloader
+            .download_file(
+                profile.super_empty_file_name,
+                profile.super_empty_url,
+                &extracted.directory,
+                FileDownloadOptions {
+                    expected_size: Some(profile.super_empty_size),
+                    expected_sha256: Some(profile.super_empty_sha256.to_string()),
+                    force_refresh: false,
+                },
+                self.sink.clone(),
+            )
+            .await?;
+        if let Err(error) = verify_super_empty(
+            extract_dir.join(profile.super_empty_file_name),
+            profile.super_empty_sha256,
+            self.sink.clone(),
+        )
+        .await
+        {
+            let _ = std::fs::remove_file(extract_dir.join(profile.super_empty_file_name));
+            return Err(error);
+        }
+
+        let hash_asset = release
+            .asset(AssetKind::HashManifest)
+            .ok_or_else(|| CoreError::Verification("missing hash asset".into()))?;
+        downloader
+            .download_file(
+                &hash_asset.name,
+                &hash_asset.download_url,
+                &download_dir,
+                FileDownloadOptions {
+                    expected_size: Some(hash_asset.size),
+                    expected_sha256: None,
+                    force_refresh: true,
+                },
+                self.sink.clone(),
+            )
+            .await?;
+        let hash_manifest = download_dir.join(&hash_asset.name);
+
+        let report = match verify_firmware_images(
+            &release.tag,
+            &hash_manifest,
+            &extracted.directory,
+            &profile,
+            self.sink.clone(),
+        )
+        .await
+        {
             Ok(report) => report,
             Err(error) => {
                 invalidate_cached_archives(&release, &download_dir);
                 log(
                     &self.sink,
                     LogLevel::Warning,
-                    "Removed cached firmware archives after extraction/verification failure so the next attempt re-downloads them cleanly",
+                    "Removed cached firmware archives after checksum/set verification failure so the next attempt re-downloads them cleanly",
                 );
                 return Err(error);
             }
@@ -225,65 +296,6 @@ impl WorkerState {
         );
         emit(&self.sink, CoreEvent::Stage(PipelineStage::FirmwareReady));
         Ok(())
-    }
-
-    async fn extract_and_verify(
-        &self,
-        release: &FirmwareRelease,
-        profile: &DeviceProfile,
-        download_dir: &Path,
-        extract_dir: &Path,
-        downloader: &DownloadManager,
-    ) -> Result<VerificationReport> {
-        let extracted =
-            extract_release_archives(release, download_dir, extract_dir, self.sink.clone()).await?;
-
-        downloader
-            .download_file(
-                profile.super_empty_file_name,
-                profile.super_empty_url,
-                &extracted.directory,
-                FileDownloadOptions {
-                    expected_size: Some(profile.super_empty_size),
-                    expected_sha256: Some(profile.super_empty_sha256.to_string()),
-                    force_refresh: false,
-                },
-                self.sink.clone(),
-            )
-            .await?;
-        verify_super_empty(
-            extract_dir.join(profile.super_empty_file_name),
-            profile.super_empty_sha256,
-            self.sink.clone(),
-        )
-        .await?;
-
-        let hash_asset = release
-            .asset(AssetKind::HashManifest)
-            .ok_or_else(|| CoreError::Verification("missing hash asset".into()))?;
-        downloader
-            .download_file(
-                &hash_asset.name,
-                &hash_asset.download_url,
-                download_dir,
-                FileDownloadOptions {
-                    expected_size: Some(hash_asset.size),
-                    expected_sha256: None,
-                    force_refresh: true,
-                },
-                self.sink.clone(),
-            )
-            .await?;
-        let hash_manifest = download_dir.join(&hash_asset.name);
-
-        verify_firmware_images(
-            &release.tag,
-            &hash_manifest,
-            &extracted.directory,
-            profile,
-            self.sink.clone(),
-        )
-        .await
     }
 
     async fn ensure_fastboot(&mut self) -> Result<Fastboot> {
@@ -372,6 +384,10 @@ impl WorkerState {
         })?;
 
         let lock_root = app_data_root();
+        // Hold the exclusive prepare/staging lock continuously from rehash/copy through helper
+        // exit so preparation cleanup can never delete a live staging directory in the window
+        // before the helper acquires the exclusive flash lock itself.
+        let staging_lock = acquire_staging_lock(&lock_root)?;
         drop(acquire_flash_lock(&lock_root, LockMode::Exclusive)?);
 
         let report =
@@ -384,7 +400,7 @@ impl WorkerState {
         }
 
         emit(&self.sink, CoreEvent::Stage(PipelineStage::PlanConfirmed));
-        run_isolated_flash(
+        let result = run_isolated_flash(
             prepared.fastboot.path().to_path_buf(),
             prepared.profile.clone(),
             report,
@@ -393,7 +409,9 @@ impl WorkerState {
             lock_root,
             self.sink.clone(),
         )
-        .await
+        .await;
+        drop(staging_lock);
+        result
     }
 
     async fn reboot(&mut self, serial: &str) -> Result<()> {
@@ -427,9 +445,106 @@ fn remove_stale_workdirs(data_root: &Path) {
 
 fn invalidate_cached_archives(release: &FirmwareRelease, download_dir: &Path) {
     for asset in release.downloadable_assets() {
+        if !matches!(
+            asset.kind(),
+            AssetKind::BootArchive
+                | AssetKind::FirmwareArchive
+                | AssetKind::LogicalArchiveSingle
+                | AssetKind::LogicalArchivePart(_)
+        ) {
+            continue;
+        }
         let path = download_dir.join(&asset.name);
         if path.exists() {
             let _ = std::fs::remove_file(path);
         }
+    }
+}
+
+fn should_invalidate_archives_on_extract_error(error: &CoreError) -> bool {
+    match error {
+        CoreError::Archive(message) => !message.starts_with("insufficient disk space"),
+        CoreError::UnsafeArchiveEntry(_) => true,
+        CoreError::Io(err) => matches!(
+            err.kind(),
+            std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+        ),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{invalidate_cached_archives, should_invalidate_archives_on_extract_error};
+    use nothing_flasher_core::CoreError;
+    use nothing_flasher_core::models::{FirmwareRelease, ReleaseAsset};
+
+    #[test]
+    fn archive_invalidation_removes_only_archives() {
+        let temp = tempfile::tempdir().unwrap();
+        let asset = |name: &str| ReleaseAsset {
+            name: name.to_string(),
+            size: 10,
+            download_url: format!("https://example.invalid/{name}"),
+        };
+        let release = FirmwareRelease {
+            tag: "Pong_test".into(),
+            version: "test".into(),
+            published_at: "".into(),
+            assets: vec![
+                asset("Pong_test-hash.sha256"),
+                asset("Pong_test-image-boot.tar.zst"),
+                asset("Pong_test-image-firmware.tar.zst"),
+                asset("Pong_test-image-logical.tar.zst.001"),
+            ],
+            complete: true,
+            unavailable_reason: None,
+        };
+        for name in [
+            "Pong_test-hash.sha256",
+            "Pong_test-image-boot.tar.zst",
+            "Pong_test-image-firmware.tar.zst",
+            "Pong_test-image-logical.tar.zst.001",
+            "notes.txt",
+        ] {
+            std::fs::write(temp.path().join(name), b"content").unwrap();
+        }
+
+        invalidate_cached_archives(&release, temp.path());
+
+        assert!(!temp.path().join("Pong_test-image-boot.tar.zst").exists());
+        assert!(
+            !temp
+                .path()
+                .join("Pong_test-image-firmware.tar.zst")
+                .exists()
+        );
+        assert!(
+            !temp
+                .path()
+                .join("Pong_test-image-logical.tar.zst.001")
+                .exists()
+        );
+        assert!(temp.path().join("Pong_test-hash.sha256").exists());
+        assert!(temp.path().join("notes.txt").exists());
+    }
+
+    #[test]
+    fn archive_invalidation_ignores_environmental_extract_errors() {
+        assert!(!should_invalidate_archives_on_extract_error(
+            &CoreError::Archive("insufficient disk space while extracting boot.img".into())
+        ));
+        assert!(!should_invalidate_archives_on_extract_error(
+            &CoreError::Io(std::io::Error::from(std::io::ErrorKind::StorageFull))
+        ));
+        assert!(should_invalidate_archives_on_extract_error(&CoreError::Io(
+            std::io::Error::from(std::io::ErrorKind::InvalidData)
+        )));
+        assert!(should_invalidate_archives_on_extract_error(
+            &CoreError::UnsafeArchiveEntry("../evil.img".into())
+        ));
+        assert!(should_invalidate_archives_on_extract_error(
+            &CoreError::Archive("missing logical archive part".into())
+        ));
     }
 }
