@@ -149,6 +149,10 @@ fn prepare_extract_dir(path: &Path) -> Result<()> {
             std::fs::remove_file(entry.path())?;
         }
     }
+    let stale_report = path.join("verification-report.json");
+    if stale_report.exists() {
+        std::fs::remove_file(stale_report)?;
+    }
     Ok(())
 }
 
@@ -198,9 +202,9 @@ async fn extract_named_archive(
         }
     });
 
-    let result = task.await?;
+    let result = task.await;
     monitor.abort();
-    let images = result?;
+    let images = result??;
     emit(
         &sink,
         CoreEvent::ExtractionFinished {
@@ -223,15 +227,15 @@ fn extract_tar_zst(
 
     for entry in archive.entries()? {
         let mut entry = entry?;
+        if entry.header().entry_type() != tar::EntryType::Regular {
+            continue;
+        }
         let entry_path = entry.path()?.into_owned();
         let Some(file_name) = validate_archive_entry(&entry_path)? else {
             continue;
         };
-        if entry.header().entry_type() != tar::EntryType::Regular {
-            continue;
-        }
         let available = fs2::available_space(extract_dir)?;
-        let required = entry.size().saturating_add(64 * 1024 * 1024);
+        let required = entry.size().saturating_add(128 * 1024 * 1024);
         if available < required {
             return Err(CoreError::Archive(format!(
                 "insufficient disk space while extracting {file_name}: need {:.1} GiB including safety margin, have {:.1} GiB",
@@ -346,5 +350,44 @@ mod tests {
         );
         assert!(validate_archive_entry(Path::new("../boot.img")).is_err());
         assert!(validate_archive_entry(Path::new("x/boot.img")).is_err());
+    }
+
+    #[test]
+    fn skips_non_regular_entries_before_validating_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive_path = temp.path().join("boot.tar.zst");
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            builder.append_dir("nested_dir", temp.path()).unwrap();
+            builder.append_dir(".", temp.path()).unwrap();
+            let mut header = tar::Header::new_gnu();
+            header.set_size(4);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "./boot.img", &b"boot"[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        std::fs::write(
+            &archive_path,
+            zstd::stream::encode_all(&tar_bytes[..], 3).unwrap(),
+        )
+        .unwrap();
+
+        let extract_dir = temp.path().join("out");
+        std::fs::create_dir_all(&extract_dir).unwrap();
+        let images = super::extract_tar_zst(
+            std::slice::from_ref(&archive_path),
+            &extract_dir,
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        )
+        .unwrap();
+        assert_eq!(images, vec!["boot.img".to_string()]);
+        assert_eq!(
+            std::fs::read(extract_dir.join("boot.img")).unwrap(),
+            b"boot"
+        );
     }
 }

@@ -18,6 +18,9 @@ pub async fn verify_firmware_images(
     sink: EventSink,
 ) -> Result<VerificationReport> {
     let hash_manifest = hash_manifest.as_ref();
+    if !hash_manifest.is_file() {
+        return Err(CoreError::NotAFile(hash_manifest.to_path_buf()));
+    }
     let extract_dir = extract_dir.as_ref();
     emit(
         &sink,
@@ -126,19 +129,130 @@ pub async fn verify_firmware_images(
     Ok(report)
 }
 
+pub async fn verify_report_files(
+    report: &VerificationReport,
+    profile: &DeviceProfile,
+    sink: EventSink,
+) -> Result<VerificationReport> {
+    if !report.directory.is_dir() {
+        return Err(CoreError::Verification(format!(
+            "firmware directory does not exist: {}",
+            report.directory.display()
+        )));
+    }
+
+    let mut by_name = BTreeMap::new();
+    for image in &report.files {
+        if by_name.insert(image.file_name.clone(), image).is_some() {
+            return Err(CoreError::Verification(format!(
+                "duplicate image in verification report: {}",
+                image.file_name
+            )));
+        }
+    }
+
+    let required = profile
+        .required_images()
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    let reported = by_name.keys().cloned().collect::<BTreeSet<_>>();
+    let missing = required.difference(&reported).cloned().collect::<Vec<_>>();
+    if !missing.is_empty() {
+        return Err(CoreError::MissingImages(missing.join(", ")));
+    }
+    let extra = reported.difference(&required).cloned().collect::<Vec<_>>();
+    if !extra.is_empty() {
+        return Err(CoreError::UnexpectedImages(extra.join(", ")));
+    }
+
+    emit(
+        &sink,
+        CoreEvent::Stage(crate::models::PipelineStage::Verifying),
+    );
+    log(
+        &sink,
+        LogLevel::Info,
+        "Re-verifying image hashes and sizes before writing",
+    );
+
+    let mut verified = Vec::new();
+    for file_name in profile.required_images() {
+        let expected = by_name[&file_name];
+        let path = report.directory.join(&file_name);
+        if !path.is_file() {
+            return Err(CoreError::NotAFile(path));
+        }
+        let size = std::fs::metadata(&path)?.len();
+        if size == 0 || size != expected.size {
+            return Err(CoreError::Verification(format!(
+                "{file_name} size mismatch: expected {} bytes, got {size}",
+                expected.size
+            )));
+        }
+        let actual = hash_file_with_events(&path, &file_name, size, sink.clone()).await?;
+        if !actual.eq_ignore_ascii_case(&expected.sha256) {
+            return Err(CoreError::ChecksumMismatch {
+                file: file_name,
+                expected: expected.sha256.clone(),
+                actual,
+            });
+        }
+        verified.push(VerifiedImage {
+            file_name,
+            sha256: actual,
+            size,
+        });
+    }
+
+    verify_super_empty(
+        report.directory.join(profile.super_empty_file_name),
+        profile.super_empty_sha256,
+        sink.clone(),
+    )
+    .await?;
+    verify_super_size(report, profile)?;
+
+    Ok(VerificationReport {
+        build: report.build.clone(),
+        directory: report.directory.clone(),
+        files: verified,
+    })
+}
+
+fn verify_super_size(report: &VerificationReport, profile: &DeviceProfile) -> Result<()> {
+    let path = report.directory.join(profile.super_empty_file_name);
+    let size = std::fs::metadata(&path)?.len();
+    if profile.super_empty_size > 0 && size != profile.super_empty_size {
+        return Err(CoreError::Verification(format!(
+            "{} size mismatch: expected {} bytes, got {size}",
+            profile.super_empty_file_name, profile.super_empty_size
+        )));
+    }
+    Ok(())
+}
+
 pub async fn verify_super_empty(
     path: impl AsRef<Path>,
     expected_sha256: &str,
     sink: EventSink,
 ) -> Result<()> {
     let path = path.as_ref();
+    if !path.is_file() {
+        return Err(CoreError::NotAFile(path.to_path_buf()));
+    }
     let size = std::fs::metadata(path)?.len();
+    if size == 0 {
+        return Err(CoreError::Verification(format!(
+            "{} is empty",
+            path.display()
+        )));
+    }
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| "super_empty.img".to_string());
     let actual = hash_file_with_events(path, &file_name, size, sink).await?;
-    if actual != expected_sha256 {
+    if !actual.eq_ignore_ascii_case(expected_sha256) {
         return Err(CoreError::ChecksumMismatch {
             file: file_name,
             expected: expected_sha256.to_string(),
@@ -183,9 +297,9 @@ async fn hash_file_with_events(
         }
     });
 
-    let result = task.await?;
+    let result = task.await;
     monitor.abort();
-    let hash = result?;
+    let hash = result??;
     emit(
         &sink,
         CoreEvent::VerificationFinished {
@@ -209,6 +323,11 @@ fn hash_file(path: &Path, progress: Arc<AtomicU64>) -> Result<String> {
         progress.fetch_add(read as u64, Ordering::Relaxed);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+pub fn sha256_file_sync(path: &Path) -> Result<String> {
+    let progress = Arc::new(AtomicU64::new(0));
+    hash_file(path, progress)
 }
 
 pub fn parse_sha256_manifest(path: &Path) -> Result<BTreeMap<String, String>> {
@@ -237,13 +356,24 @@ pub fn parse_sha256_manifest(path: &Path) -> Result<BTreeMap<String, String>> {
         }
         let without_star = raw_name.strip_prefix('*').unwrap_or(raw_name);
         let without_dot = without_star.strip_prefix("./").unwrap_or(without_star);
-        if without_dot.contains('/') || without_dot.contains('\\') || !without_dot.ends_with(".img")
+        if without_dot.contains('/')
+            || without_dot.contains('\\')
+            || without_dot.starts_with('.')
+            || !without_dot.ends_with(".img")
         {
             return Err(CoreError::Verification(format!(
                 "unsafe or non-image manifest entry {without_dot}"
             )));
         }
-        entries.insert(without_dot.to_string(), hash.to_ascii_lowercase());
+        let hash_lower = hash.to_ascii_lowercase();
+        if entries
+            .insert(without_dot.to_string(), hash_lower)
+            .is_some()
+        {
+            return Err(CoreError::Verification(format!(
+                "duplicate manifest entry for {without_dot}"
+            )));
+        }
     }
     if entries.is_empty() {
         return Err(CoreError::Verification(
@@ -270,7 +400,7 @@ fn list_extracted_images(extract_dir: &Path) -> Result<BTreeMap<String, PathBuf>
 
 #[cfg(test)]
 mod tests {
-    use super::parse_sha256_manifest;
+    use super::{parse_sha256_manifest, sha256_file_sync};
     use std::io::Write;
 
     #[test]
@@ -279,7 +409,7 @@ mod tests {
         writeln!(file, "# header").unwrap();
         writeln!(
             file,
-            "b60d95ccfbdaba1f867439bc877961ca0c70a8fbeedcf0b95ec692c53fce2736 *./abl.img"
+            "B60D95CCFBDABA1F867439BC877961CA0C70A8FBEEDCF0B95EC692C53FCE2736 *./abl.img"
         )
         .unwrap();
         let entries = parse_sha256_manifest(file.path()).unwrap();
@@ -298,5 +428,24 @@ mod tests {
         )
         .unwrap();
         assert!(parse_sha256_manifest(file.path()).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_manifest_entries() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let hash = "b60d95ccfbdaba1f867439bc877961ca0c70a8fbeedcf0b95ec692c53fce2736";
+        writeln!(file, "{hash} *./abl.img").unwrap();
+        writeln!(file, "{hash} ./abl.img").unwrap();
+        assert!(parse_sha256_manifest(file.path()).is_err());
+    }
+
+    #[test]
+    fn sha256_sync_hashes_bytes() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(temp.path(), b"abc").unwrap();
+        assert_eq!(
+            sha256_file_sync(temp.path()).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 }

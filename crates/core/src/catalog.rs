@@ -37,6 +37,8 @@ impl CatalogClient {
         std::fs::create_dir_all(cache_dir)?;
         let http = reqwest::Client::builder()
             .user_agent("nothing-flasher/0.1")
+            .connect_timeout(std::time::Duration::from_secs(20))
+            .read_timeout(std::time::Duration::from_secs(60))
             .build()?;
         Ok(Self {
             http,
@@ -57,7 +59,15 @@ impl CatalogClient {
             request = request.header(AUTHORIZATION, format!("Bearer {token}"));
         }
 
-        let response = request.send().await.map_err(CoreError::Http)?;
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => {
+                if let Some(cached) = cached {
+                    return Ok(cached.releases);
+                }
+                return Err(CoreError::Http(error));
+            }
+        };
 
         if !response.status().is_success() {
             if let Some(cached) = cached {
@@ -76,11 +86,18 @@ impl CatalogClient {
             )));
         }
 
-        let first_page: Vec<GitHubRelease> = response.json().await.map_err(CoreError::Http)?;
+        let first_page: Vec<GitHubRelease> = match response.json().await {
+            Ok(page) => page,
+            Err(error) => {
+                if let Some(cached) = cached {
+                    return Ok(cached.releases);
+                }
+                return Err(CoreError::Http(error));
+            }
+        };
         let mut all_releases = first_page;
+        let mut complete_pagination = true;
 
-        // The archive currently fits comfortably in one page. Fetch additional pages when GitHub
-        // indicates that the device matrix has grown beyond the first hundred releases.
         for page in 2..=5 {
             if all_releases.len() < (page as usize - 1) * 100 {
                 break;
@@ -94,12 +111,20 @@ impl CatalogClient {
             {
                 page_request = page_request.header(AUTHORIZATION, format!("Bearer {token}"));
             }
-            let page_response = page_request.send().await.map_err(CoreError::Http)?;
-            if !page_response.status().is_success() {
-                break;
-            }
-            let releases: Vec<GitHubRelease> =
-                page_response.json().await.map_err(CoreError::Http)?;
+            let page_response = match page_request.send().await {
+                Ok(response) if response.status().is_success() => response,
+                _ => {
+                    complete_pagination = false;
+                    break;
+                }
+            };
+            let releases: Vec<GitHubRelease> = match page_response.json().await {
+                Ok(releases) => releases,
+                Err(_) => {
+                    complete_pagination = false;
+                    break;
+                }
+            };
             let done = releases.len() < 100;
             all_releases.extend(releases);
             if done {
@@ -113,11 +138,18 @@ impl CatalogClient {
             .map(analyze_release)
             .collect::<Vec<_>>();
 
-        let cache = CachedCatalog {
-            releases: releases.clone(),
-        };
-        if let Ok(serialized) = serde_json::to_string_pretty(&cache) {
-            let _ = std::fs::write(&self.cache_path, serialized);
+        if complete_pagination {
+            let cache = CachedCatalog {
+                releases: releases.clone(),
+            };
+            if let Ok(serialized) = serde_json::to_string_pretty(&cache) {
+                let tmp = self.cache_path.with_extension("json.tmp");
+                if std::fs::write(&tmp, serialized).is_ok() {
+                    let _ = std::fs::rename(tmp, &self.cache_path);
+                } else {
+                    let _ = std::fs::remove_file(tmp);
+                }
+            }
         }
         Ok(releases)
     }

@@ -68,6 +68,9 @@ struct FlasherApp {
     plan_lines: Vec<String>,
     plan_warnings: Vec<String>,
     plan_acknowledged: bool,
+    plan_id: Option<String>,
+    plan_valid_for_flash: bool,
+    last_flash_serial: Option<String>,
     flash_step: Option<(usize, usize, String)>,
     flash_complete: bool,
     last_device_poll: Instant,
@@ -109,6 +112,9 @@ impl FlasherApp {
             plan_lines: Vec::new(),
             plan_warnings: Vec::new(),
             plan_acknowledged: false,
+            plan_id: None,
+            plan_valid_for_flash: false,
+            last_flash_serial: None,
             flash_step: None,
             flash_complete: false,
             last_device_poll: Instant::now() - Duration::from_secs(10),
@@ -152,9 +158,7 @@ impl FlasherApp {
     }
 
     fn poll_device_if_needed(&mut self) {
-        if self.firmware.is_none()
-            || self.operation != Operation::Idle
-            || self.flash_complete
+        if self.operation != Operation::Idle
             || self.last_device_poll.elapsed() < Duration::from_secs(3)
         {
             return;
@@ -209,6 +213,8 @@ impl FlasherApp {
             } => {
                 self.operation = Operation::Idle;
                 self.flash_complete = false;
+                self.clear_plan();
+                self.flash_step = None;
                 self.firmware = Some(FirmwareStatus {
                     build: build.clone(),
                     directory,
@@ -218,10 +224,16 @@ impl FlasherApp {
                     "Firmware {build} is verified and ready ({image_count} images)"
                 ));
             }
-            CoreEvent::PlanPreview { lines, warnings } => {
+            CoreEvent::PlanPreview {
+                lines,
+                warnings,
+                plan_id,
+            } => {
                 self.operation = Operation::Idle;
                 self.plan_lines = lines;
                 self.plan_warnings = warnings;
+                self.plan_id = Some(plan_id);
+                self.plan_valid_for_flash = true;
                 self.plan_acknowledged = false;
                 self.push_log("Flash plan generated; review it before confirming");
             }
@@ -335,14 +347,26 @@ impl FlasherApp {
             CoreEvent::FlashFinished => {
                 self.operation = Operation::Idle;
                 self.flash_complete = true;
-                self.push_log("Flashing completed successfully");
+                self.plan_acknowledged = false;
+                self.plan_valid_for_flash = false;
+                self.plan_id = None;
+                self.push_log(
+                    "Flashing completed successfully. Generate and confirm a fresh plan before flashing again.",
+                );
             }
             CoreEvent::FlashAborted { reason } => {
                 self.operation = Operation::Idle;
+                self.stage = PipelineStage::Aborted;
+                self.flash_complete = false;
+                self.plan_acknowledged = false;
+                self.plan_valid_for_flash = false;
+                self.plan_id = None;
                 self.push_log(format!("Flashing aborted: {reason}"));
             }
             CoreEvent::OperationFailed { .. } => {
-                self.operation = Operation::Idle;
+                if self.operation != Operation::Flashing {
+                    self.operation = Operation::Idle;
+                }
             }
             CoreEvent::Rebooted => {
                 self.operation = Operation::Idle;
@@ -357,29 +381,65 @@ impl FlasherApp {
             .and_then(|index| self.releases.get(index))
     }
 
+    fn clear_plan(&mut self) {
+        self.plan_lines.clear();
+        self.plan_warnings.clear();
+        self.plan_acknowledged = false;
+        self.plan_id = None;
+        self.plan_valid_for_flash = false;
+        self.flash_complete = false;
+    }
+
+    fn invalidate_plan_acknowledgement(&mut self) {
+        self.plan_acknowledged = false;
+        self.plan_id = None;
+        self.plan_valid_for_flash = false;
+    }
+
     fn set_toggle(&mut self, kind: ToggleKind) {
         match kind {
             ToggleKind::WipeData => {
                 self.options.wipe_data = !self.options.wipe_data;
-                self.plan_lines.clear();
-                self.plan_acknowledged = false;
+                self.clear_plan();
             }
             ToggleKind::BothSlots => {
                 self.options.flash_both_slots = !self.options.flash_both_slots;
-                self.plan_lines.clear();
-                self.plan_acknowledged = false;
+                self.clear_plan();
             }
             ToggleKind::DisableAvb => {
                 self.options.disable_avb = !self.options.disable_avb;
-                self.plan_lines.clear();
-                self.plan_acknowledged = false;
+                self.clear_plan();
             }
             ToggleKind::Acknowledge => {
-                if !self.plan_lines.is_empty() {
+                if !self.plan_lines.is_empty() && self.plan_valid_for_flash {
                     self.plan_acknowledged = !self.plan_acknowledged;
                 }
             }
         }
+    }
+
+    fn device_ready(&self) -> bool {
+        self.device
+            .as_ref()
+            .map(|device| {
+                device.validation_error.is_none()
+                    && device
+                        .product
+                        .as_deref()
+                        .map(|product| !product.trim().is_empty())
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false)
+    }
+
+    fn can_flash(&self) -> bool {
+        self.firmware.is_some()
+            && self.device_ready()
+            && !self.plan_lines.is_empty()
+            && self.plan_acknowledged
+            && self.plan_valid_for_flash
+            && self.plan_id.is_some()
+            && !self.operation.busy()
     }
 
     fn aggregate_progress(map: &BTreeMap<String, (u64, u64)>) -> (u64, u64) {
@@ -520,29 +580,14 @@ impl Render for FlasherApp {
         let busy = self.operation.busy();
         let selected = self.selected_release().cloned();
         let firmware_ready = self.firmware.is_some();
-        let device_ready = self
-            .device
-            .as_ref()
-            .map(|device| {
-                device.validation_error.is_none()
-                    && device
-                        .product
-                        .as_deref()
-                        .map(|product| product.eq_ignore_ascii_case("pong"))
-                        .unwrap_or(false)
-            })
-            .unwrap_or(false);
+        let device_ready = self.device_ready();
         let can_download = selected
             .as_ref()
             .map(|release| release.complete)
             .unwrap_or(false)
             && !busy;
         let can_plan = firmware_ready && !busy;
-        let can_flash = firmware_ready
-            && device_ready
-            && !self.plan_lines.is_empty()
-            && self.plan_acknowledged
-            && !busy;
+        let can_flash = self.can_flash();
 
         let release_rows = self
             .releases
@@ -566,10 +611,10 @@ impl Render for FlasherApp {
                                 this.firmware = None;
                                 this.device = None;
                                 this.flash_complete = false;
+                                this.flash_step = None;
                             }
                             this.selected_release = Some(index);
-                            this.plan_lines.clear();
-                            this.plan_acknowledged = false;
+                            this.clear_plan();
                             cx.notify();
                         }
                     }))
@@ -705,7 +750,8 @@ impl Render for FlasherApp {
                                                 this.download_progress.clear();
                                                 this.extraction_progress.clear();
                                                 this.verification_progress.clear();
-                                                this.plan_lines.clear();
+                                                this.clear_plan();
+                                                this.flash_step = None;
                                                 this.firmware = None;
                                                 this.send_operation(
                                                     Operation::PreparingFirmware,
@@ -724,8 +770,7 @@ impl Render for FlasherApp {
                                         this.on_click(cx.listener(|this, _, _, cx| {
                                             this.releases.clear();
                                             this.selected_release = None;
-                                            this.plan_lines.clear();
-                                            this.plan_acknowledged = false;
+                                            this.clear_plan();
                                             this.firmware = None;
                                             this.device = None;
                                             this.flash_complete = false;
@@ -818,7 +863,7 @@ impl Render for FlasherApp {
                                             .child(
                                                 div()
                                                     .id("check-device")
-                                                    .when(firmware_ready && !busy, |this| {
+                                                    .when(!busy, |this| {
                                                         this.on_click(cx.listener(|this, _, _, cx| {
                                                             this.last_device_poll = Instant::now();
                                                             this.send_operation(
@@ -828,7 +873,7 @@ impl Render for FlasherApp {
                                                             cx.notify();
                                                         }))
                                                     })
-                                                    .child(button("Refresh", firmware_ready && !busy, false)),
+                                                    .child(button("Refresh", !busy, false)),
                                             ),
                                     )
                                     .child(
@@ -886,6 +931,9 @@ impl Render for FlasherApp {
                                                     .id("confirm-flash")
                                                     .when(can_flash, |this| {
                                                         this.on_click(cx.listener(|this, _, _, cx| {
+                                                            if !this.can_flash() {
+                                                                return;
+                                                            }
                                                             let options = this.options;
                                                             let Some(serial) = this
                                                                 .device
@@ -896,11 +944,18 @@ impl Render for FlasherApp {
                                                                 cx.notify();
                                                                 return;
                                                             };
+                                                            let Some(plan_id) = this.plan_id.clone() else {
+                                                                this.push_log("Cannot flash without a generated plan");
+                                                                cx.notify();
+                                                                return;
+                                                            };
                                                             this.flash_complete = false;
                                                             this.verification_progress.clear();
+                                                            this.invalidate_plan_acknowledgement();
+                                                            this.last_flash_serial = Some(serial.clone());
                                                             this.send_operation(
                                                                 Operation::Flashing,
-                                                                WorkerCommand::Flash { options, serial },
+                                                                WorkerCommand::Flash { options, serial, plan_id },
                                                             );
                                                             cx.notify();
                                                         }))
@@ -954,10 +1009,17 @@ impl Render for FlasherApp {
                                                         .id("reboot-system")
                                                         .when(!busy, |this| {
                                                             this.on_click(cx.listener(|this, _, _, cx| {
-                                                                this.send_operation(
-                                                                    Operation::Rebooting,
-                                                                    WorkerCommand::RebootSystem,
-                                                                );
+                                                                let serial = this.last_flash_serial.clone().or_else(|| {
+                                                                    this.device.as_ref().map(|device| device.serial.clone())
+                                                                });
+                                                                if let Some(serial) = serial {
+                                                                    this.send_operation(
+                                                                        Operation::Rebooting,
+                                                                        WorkerCommand::RebootSystem { serial },
+                                                                    );
+                                                                } else {
+                                                                    this.push_log("No flashed device serial available to reboot");
+                                                                }
                                                                 cx.notify();
                                                             }))
                                                         })
@@ -1015,7 +1077,7 @@ fn main() {
         if let Err(error) =
             runtime.block_on(flash_worker::flash_worker_main(PathBuf::from(job_path)))
         {
-            eprintln!("flash worker failed to start: {error}");
+            eprintln!("flash worker failed: {error}");
             std::process::exit(1);
         }
         return;
@@ -1036,7 +1098,7 @@ fn main() {
                     weak_view
                         .update(cx, |app, cx| {
                             if app.operation == Operation::Flashing {
-                                app.push_log("Close is disabled while flashing; wait for completion or abort");
+                                app.push_log("Window close is disabled while flashing; an isolated helper continues safely even if the app exits");
                                 cx.notify();
                                 false
                             } else {
@@ -1051,4 +1113,147 @@ fn main() {
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_app() -> FlasherApp {
+        FlasherApp {
+            bridge: CoreBridge::start(),
+            releases: Vec::new(),
+            selected_release: None,
+            stage: PipelineStage::FirmwareReady,
+            operation: Operation::Idle,
+            options: FlashOptions::default(),
+            download_progress: BTreeMap::new(),
+            extraction_progress: BTreeMap::new(),
+            verification_progress: BTreeMap::new(),
+            download_total: 0,
+            extraction_total: 0,
+            verification_total: 0,
+            logs: VecDeque::new(),
+            device: Some(DeviceStatus {
+                serial: "SERIAL1".into(),
+                product: Some("pong".into()),
+                userspace_fastboot: false,
+                validation_error: None,
+            }),
+            firmware: Some(FirmwareStatus {
+                build: "Pong_test".into(),
+                directory: PathBuf::from("/tmp/test"),
+                image_count: 36,
+            }),
+            plan_lines: Vec::new(),
+            plan_warnings: Vec::new(),
+            plan_acknowledged: false,
+            plan_id: None,
+            plan_valid_for_flash: false,
+            last_flash_serial: None,
+            flash_step: None,
+            flash_complete: false,
+            last_device_poll: Instant::now(),
+        }
+    }
+
+    fn plan_preview(id: &str) -> CoreEvent {
+        CoreEvent::PlanPreview {
+            lines: vec!["1. Set active slot to A".into()],
+            warnings: vec![],
+            plan_id: id.into(),
+        }
+    }
+
+    #[test]
+    fn confirm_flash_requires_plan_and_acknowledgement() {
+        let mut app = test_app();
+        assert!(!app.can_flash());
+
+        app.handle_event(plan_preview("plan-1"));
+        assert!(!app.can_flash());
+
+        app.set_toggle(ToggleKind::Acknowledge);
+        assert!(app.can_flash());
+    }
+
+    #[test]
+    fn flash_success_and_abort_invalidate_confirmation() {
+        let mut app = test_app();
+        app.handle_event(plan_preview("plan-1"));
+        app.set_toggle(ToggleKind::Acknowledge);
+        assert!(app.can_flash());
+
+        app.handle_event(CoreEvent::FlashFinished);
+        assert!(!app.can_flash());
+        assert!(app.flash_complete);
+        assert!(!app.plan_acknowledged);
+
+        app.handle_event(plan_preview("plan-2"));
+        app.set_toggle(ToggleKind::Acknowledge);
+        assert!(app.can_flash());
+
+        app.handle_event(CoreEvent::FlashAborted {
+            reason: "boom".into(),
+        });
+        assert!(!app.can_flash());
+        assert!(!app.flash_complete);
+        assert_eq!(app.stage, PipelineStage::Aborted);
+    }
+
+    #[test]
+    fn option_or_firmware_change_clears_plan() {
+        let mut app = test_app();
+        app.handle_event(plan_preview("plan-1"));
+        app.set_toggle(ToggleKind::Acknowledge);
+        assert!(app.can_flash());
+
+        app.set_toggle(ToggleKind::DisableAvb);
+        assert!(!app.can_flash());
+        assert!(app.plan_lines.is_empty());
+
+        app.handle_event(plan_preview("plan-3"));
+        app.set_toggle(ToggleKind::Acknowledge);
+        assert!(app.can_flash());
+        app.handle_event(CoreEvent::FirmwarePrepared {
+            build: "Pong_other".into(),
+            directory: PathBuf::from("/tmp/other"),
+            image_count: 36,
+        });
+        assert!(!app.can_flash());
+        assert!(app.plan_lines.is_empty());
+    }
+
+    #[test]
+    fn core_validation_error_blocks_flash_even_when_product_is_pong() {
+        let mut app = test_app();
+        app.handle_event(plan_preview("plan-1"));
+        app.set_toggle(ToggleKind::Acknowledge);
+
+        app.device.as_mut().unwrap().validation_error = Some("bootloader locked".into());
+        assert!(!app.can_flash());
+
+        app.device.as_mut().unwrap().validation_error = None;
+        app.device.as_mut().unwrap().product = None;
+        assert!(!app.can_flash());
+    }
+
+    #[test]
+    fn unrelated_operation_failed_does_not_unlock_flashing_state() {
+        let mut app = test_app();
+        app.handle_event(plan_preview("plan-1"));
+        app.set_toggle(ToggleKind::Acknowledge);
+        app.operation = Operation::Flashing;
+
+        app.handle_event(CoreEvent::OperationFailed {
+            reason: "stale device check".into(),
+        });
+        assert_eq!(app.operation, Operation::Flashing);
+
+        app.handle_event(CoreEvent::FlashAborted {
+            reason: "flash failed".into(),
+        });
+        assert_eq!(app.operation, Operation::Idle);
+        assert!(!app.can_flash());
+    }
 }

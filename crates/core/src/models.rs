@@ -78,6 +78,12 @@ pub fn device_registry() -> Vec<DeviceProfile> {
     vec![pong_profile()]
 }
 
+pub fn profile_for_codename(codename: &str) -> Option<DeviceProfile> {
+    device_registry()
+        .into_iter()
+        .find(|profile| profile.codename.eq_ignore_ascii_case(codename))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReleaseAsset {
     pub name: String,
@@ -170,7 +176,7 @@ impl FirmwareRelease {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FlashOptions {
     pub wipe_data: bool,
     pub flash_both_slots: bool,
@@ -213,6 +219,7 @@ pub enum PipelineStage {
     PlanConfirmed,
     FlashingBootloader,
     WaitingForFastbootd,
+    FlashingFirmware,
     FlashingLogical,
     Success,
     Aborted,
@@ -231,6 +238,7 @@ impl PipelineStage {
             Self::PlanConfirmed => "Plan confirmed",
             Self::FlashingBootloader => "Flashing bootloader partitions",
             Self::WaitingForFastbootd => "Waiting for fastbootd",
+            Self::FlashingFirmware => "Flashing firmware partitions",
             Self::FlashingLogical => "Flashing logical partitions",
             Self::Success => "Success",
             Self::Aborted => "Aborted",
