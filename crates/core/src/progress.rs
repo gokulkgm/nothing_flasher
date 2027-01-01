@@ -27,6 +27,7 @@ pub enum CoreEvent {
     PlanPreview {
         lines: Vec<String>,
         warnings: Vec<String>,
+        plan_id: String,
     },
     DownloadBatchStarted {
         asset_count: usize,
