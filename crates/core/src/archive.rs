@@ -227,7 +227,8 @@ fn extract_tar_zst(
 
     for entry in archive.entries()? {
         let mut entry = entry?;
-        if entry.header().entry_type() != tar::EntryType::Regular {
+        let entry_type = entry.header().entry_type();
+        if entry_type != tar::EntryType::Regular && entry_type != tar::EntryType::GNUSparse {
             continue;
         }
         let entry_path = entry.path()?.into_owned();
@@ -389,5 +390,74 @@ mod tests {
             std::fs::read(extract_dir.join("boot.img")).unwrap(),
             b"boot"
         );
+    }
+
+    fn octal_field(value: u64) -> [u8; 12] {
+        let mut field = [0_u8; 12];
+        let encoded = format!("{value:011o}\0");
+        field.copy_from_slice(encoded.as_bytes());
+        field
+    }
+
+    // Old-GNU-format sparse tar entry: data blocks at logical offsets 0 (512
+    // bytes) and 7168 (1024 bytes) of an 8192-byte file, with a hole in
+    // between. Mirrors how upstream firmware archives store large mostly-zero
+    // images such as recovery.img.
+    fn sparse_tar_bytes() -> Vec<u8> {
+        let first_block: Vec<u8> = (0..512).map(|i| (i % 256) as u8).collect();
+        let second_block: Vec<u8> = vec![0xAB; 1024];
+        let mut header = [0_u8; 512];
+        header[0..12].copy_from_slice(b"recovery.img");
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        header[124..136].copy_from_slice(&octal_field(512 + 1024));
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[156] = b'S';
+        header[257..263].copy_from_slice(b"ustar ");
+        header[263..265].copy_from_slice(b" \0");
+        header[386..398].copy_from_slice(&octal_field(0));
+        header[398..410].copy_from_slice(&octal_field(512));
+        header[410..422].copy_from_slice(&octal_field(7168));
+        header[422..434].copy_from_slice(&octal_field(1024));
+        header[482] = 0;
+        header[483..495].copy_from_slice(&octal_field(8192));
+        header[148..156].copy_from_slice(b"        ");
+        let checksum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
+        header[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
+
+        let mut tar = header.to_vec();
+        tar.extend_from_slice(&first_block);
+        tar.extend_from_slice(&second_block);
+        tar.extend_from_slice(&[0_u8; 512]);
+        tar.extend_from_slice(&[0_u8; 1024]);
+        tar
+    }
+
+    #[test]
+    fn extracts_gnu_sparse_entries_with_holes_expanded() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive_path = temp.path().join("boot.tar.zst");
+        std::fs::write(
+            &archive_path,
+            zstd::stream::encode_all(&sparse_tar_bytes()[..], 3).unwrap(),
+        )
+        .unwrap();
+
+        let extract_dir = temp.path().join("out");
+        std::fs::create_dir_all(&extract_dir).unwrap();
+        let images = super::extract_tar_zst(
+            std::slice::from_ref(&archive_path),
+            &extract_dir,
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        )
+        .unwrap();
+        assert_eq!(images, vec!["recovery.img".to_string()]);
+        let extracted = std::fs::read(extract_dir.join("recovery.img")).unwrap();
+        assert_eq!(extracted.len(), 8192);
+        let expected_prefix: Vec<u8> = (0..512).map(|i| (i % 256) as u8).collect();
+        assert_eq!(extracted[..512], expected_prefix[..]);
+        assert!(extracted[512..7168].iter().all(|byte| *byte == 0));
+        assert!(extracted[7168..].iter().all(|byte| *byte == 0xAB));
     }
 }
